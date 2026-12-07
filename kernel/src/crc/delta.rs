@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use tracing::warn;
 
 use super::file_stats::{DeletionVectorStatsDelta, FileStatsDelta};
+use super::rows::tracks_dv_stats;
 use super::{
     Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
     FileStatsState, SetTransactionState,
@@ -17,7 +18,6 @@ use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
-use crate::table_features::TableFeature;
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +49,8 @@ pub(crate) struct CrcDelta {
     pub(crate) is_incremental_safe: bool,
     /// Unsupported operation, when known, if `is_incremental_safe` is false.
     pub(crate) unsupported_operation: Option<String>,
+    /// Why a file action's statistics are invalid, when that made `is_incremental_safe` false.
+    pub(crate) invalid_file_stats: Option<String>,
 }
 
 impl CrcDelta {
@@ -95,6 +97,7 @@ impl CrcDelta {
         } else {
             FileStatsState::Indeterminate {
                 unsupported_operation: self.unsupported_operation,
+                invalid_file_stats: self.invalid_file_stats,
             }
         };
         Some(Crc {
@@ -209,6 +212,7 @@ impl Crc {
             &delta.file_stats,
             delta.is_incremental_safe,
             delta.unsupported_operation,
+            delta.invalid_file_stats,
         );
 
         // These fields describe one exact table version and are not maintained by incremental
@@ -234,13 +238,6 @@ pub(crate) fn merge_domain_metadata(
             base.insert(domain, dm);
         }
     }
-}
-
-/// Whether a CRC records deletion vector statistics: when the table supports deletion vectors and
-/// enables them, as Delta computes them only for tables it can write deletion vectors to.
-fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
-    protocol.has_table_feature(&TableFeature::DeletionVectors)
-        && metadata.parse_table_properties().enable_deletion_vectors == Some(true)
 }
 
 /// Advance a known non-negative CRC total by `net`. Returns `None` when either input is unknown,
@@ -284,6 +281,7 @@ fn transition_file_stats(
     delta: &FileStatsDelta,
     is_incremental_safe: bool,
     unsupported_operation: Option<String>,
+    invalid_file_stats: Option<String>,
 ) -> FileStatsState {
     match current {
         // Indeterminate is terminal in incremental replay. A future full add/remove dedup
@@ -293,6 +291,7 @@ fn transition_file_stats(
         // reconciliation can recover.
         _ if !is_incremental_safe => FileStatsState::Indeterminate {
             unsupported_operation,
+            invalid_file_stats,
         },
         FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
             // Counts and bytes have no non-negative check.
@@ -644,6 +643,7 @@ mod tests {
         };
         let expected = FileStatsState::Indeterminate {
             unsupported_operation: unsupported_operation.map(str::to_owned),
+            invalid_file_stats: None,
         };
         let crc = base_crc().apply(unsafe_change, 1);
         assert_eq!(crc.file_stats_state, expected);
@@ -893,6 +893,7 @@ mod tests {
             crc.file_stats_state,
             FileStatsState::Indeterminate {
                 unsupported_operation: unsupported_operation.map(str::to_owned),
+                invalid_file_stats: None,
             }
         );
     }
