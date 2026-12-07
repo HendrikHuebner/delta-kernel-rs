@@ -107,7 +107,9 @@ pub(crate) mod fields {
     pub(crate) const VERSION: &str = "version";
     pub(crate) const LAST_UPDATED: &str = "lastUpdated";
     pub(crate) const DOMAIN: &str = "domain";
+    pub(crate) const CONFIGURATION: &str = "configuration";
     pub(crate) const REMOVED: &str = "removed";
+    pub(crate) const OPERATION: &str = "operation";
 }
 
 /// Returns the required leaf used to identify rows containing `action_name`.

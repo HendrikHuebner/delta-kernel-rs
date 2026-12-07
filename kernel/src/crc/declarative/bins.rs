@@ -1,7 +1,7 @@
 //! The plan that bins the live adds into [`CrcRows`]: one row per non-empty file-size bin and per
 //! non-empty deleted-record bin, and one per live transaction and domain.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::common::{bin_expr, long_columns};
 use crate::KernelResult;
@@ -16,6 +16,20 @@ use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema as _}
 /// The schema of [`crc_rows_plan`]'s rows.
 pub(crate) fn crc_row_schema() -> &'static SchemaRef {
     <<CrcRows as TryFromStructRows>::Row as crate::schema::ToSchema>::schema_ref()
+}
+
+/// The columns of [`SizeBin`], then those of [`DvBin`].
+pub(crate) static CRC_STAT_COLUMNS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    [
+        field_names(SizeBin::schema_ref()),
+        field_names(DvBin::schema_ref()),
+    ]
+    .concat()
+});
+
+/// The names of `schema`'s fields, in order.
+pub(crate) fn field_names(schema: &'static SchemaRef) -> Vec<&'static str> {
+    schema.fields().map(|field| field.name().as_str()).collect()
 }
 
 /// The file-size bin boundaries of a CRC without a histogram.
@@ -71,6 +85,14 @@ pub(crate) fn dv_bins(relation: PlanBuilder, keys: &[&str]) -> KernelResult<Plan
                 .aggregate_as(Agg::min(cardinality), columns::MIN_CARDINALITY)
         },
     )
+}
+
+/// `names` as column references, for [`PlanBuilder::project_onto`].
+pub(crate) fn columns_named(names: &[&'static str]) -> Vec<(&'static str, Expr)> {
+    names
+        .iter()
+        .map(|name| (*name, Expr::column([*name])))
+        .collect()
 }
 
 /// The [`CrcRows`] of live adds `adds` and live non-file actions `non_file`.
