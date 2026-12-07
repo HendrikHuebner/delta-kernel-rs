@@ -22,6 +22,7 @@ mod delta;
 mod file_size_histogram;
 mod file_stats;
 mod reader;
+pub(crate) mod rows;
 mod state;
 mod writer;
 
@@ -1489,6 +1490,7 @@ mod tests {
             valid_protocol(),
             FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             None,
             Default::default(),
@@ -1867,6 +1869,7 @@ mod tests {
         let crc = Crc {
             file_stats_state: FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             ..Default::default()
         };
@@ -1882,6 +1885,7 @@ mod tests {
         let crc = Crc {
             file_stats_state: FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             ..Default::default()
         };
