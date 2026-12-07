@@ -446,7 +446,6 @@ impl LogSegment {
     /// `sidecarFiles`; `Some(empty)` if the hint listed none (a definitive inline leaf). A
     /// non-empty list identifies a manifest checkpoint whose file actions live in those
     /// sidecars.
-    #[allow(unused)] // consumed by the scan-shape checkpoint classifier
     pub(crate) fn checkpoint_hint_sidecars(&self) -> Option<&Vec<Sidecar>> {
         self.checkpoint_hint()?
             .v2_checkpoint
@@ -460,7 +459,6 @@ impl LogSegment {
     ///
     /// `None` when the hint is absent/mismatched, carried no `checkpointMetadata`
     /// (e.g. `nonFileActions` was trimmed), lacked the tag, or the value failed to parse.
-    #[allow(unused)] // consumed by the scan-shape checkpoint classifier
     pub(crate) fn checkpoint_hint_sidecar_file_schema(&self) -> Option<StructType> {
         let non_file_actions = self
             .checkpoint_hint()?
@@ -1582,6 +1580,10 @@ impl LogSegment {
     ///   footer, then check for sidecar column to distinguish
     ///   - Has sidecar column (V2): extract sidecars, read first sidecar's schema
     ///   - No sidecar column (V1): use checkpoint schema directly
+    ///
+    /// A `_last_checkpoint` hint that lists the sidecars of the selected UUID-named checkpoint
+    /// replaces the checkpoint read, and its `sidecarFileSchema` tag replaces the sidecar footer
+    /// read.
     fn get_file_actions_schema_and_sidecars(
         &self,
         engine: &dyn Engine,
@@ -1595,6 +1597,15 @@ impl LogSegment {
         let Some(checkpoint) = self.listed.checkpoint_parts.first() else {
             return Ok((None, vec![]));
         };
+
+        if let Some(sidecars) = self.checkpoint_hint_sidecars() {
+            return self.hint_sidecar_schema_and_files(
+                engine,
+                checkpoint,
+                sidecars,
+                hint_schema.as_ref(),
+            );
+        }
 
         match &checkpoint.file_type {
             MultiPartCheckpoint { .. } => {
@@ -1654,6 +1665,33 @@ impl LogSegment {
         let file_actions_schema = match sidecar_files.first() {
             Some(first) => Some(Self::read_footer_schema(engine, first)?),
             None => checkpoint_schema.cloned(),
+        };
+        Ok((file_actions_schema, sidecar_files))
+    }
+
+    /// Takes the sidecar files from the `_last_checkpoint` hint. The file actions schema comes
+    /// from the hint's `sidecarFileSchema` tag, else the first sidecar's footer. With no sidecars
+    /// the file actions are inline, so a parquet checkpoint's own schema applies.
+    fn hint_sidecar_schema_and_files(
+        &self,
+        engine: &dyn Engine,
+        checkpoint: &ParsedLogPath<FileMeta>,
+        sidecars: &[Sidecar],
+        hint_schema: Option<&SchemaRef>,
+    ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
+        let sidecar_files: Vec<FileMeta> = sidecars
+            .iter()
+            .map(|sidecar| sidecar.to_filemeta(&self.log_root))
+            .try_collect()?;
+        let file_actions_schema = match sidecar_files.first() {
+            Some(first) => Some(match self.checkpoint_hint_sidecar_file_schema() {
+                Some(schema) => Arc::new(schema),
+                None => Self::read_footer_schema(engine, first)?,
+            }),
+            None if checkpoint.extension.as_str() == "parquet" => Some(
+                Self::read_checkpoint_schema(engine, checkpoint, hint_schema)?,
+            ),
+            None => None,
         };
         Ok((file_actions_schema, sidecar_files))
     }

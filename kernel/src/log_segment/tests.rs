@@ -1944,6 +1944,101 @@ async fn test_create_checkpoint_stream_reads_json_checkpoint_batch_without_sidec
     Ok(())
 }
 
+/// A `_last_checkpoint` hint that lists the sidecars and carries the `sidecarFileSchema` tag lets
+/// the checkpoint stream skip the sidecar lookup in the checkpoint file and the sidecar footer
+/// read, without changing the returned actions.
+#[tokio::test]
+async fn test_create_checkpoint_stream_uses_hint_sidecars_and_schema() -> KernelResult<()> {
+    let (store, log_root) = new_in_memory_store();
+    let sync_engine: Arc<dyn crate::Engine> = Arc::new(SyncEngine::new_with_store(store.clone()));
+
+    let sidecar = add_sidecar_to_store(
+        &store,
+        add_batch_simple(COMMIT_READ_SCHEMA.clone()),
+        "sidecarfile1.parquet",
+    )
+    .await?;
+    let sidecar_schema = sync_engine
+        .parquet_handler()
+        .read_parquet_footer(&sidecar)?
+        .schema;
+    let sidecar_size = i64::try_from(sidecar.size).unwrap();
+
+    let filename = "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json";
+    let checkpoint_content = format!(
+        "{}\n{}",
+        r#"{"checkpointMetadata":{"version":10}}"#,
+        serde_json::json!({"sidecar": {
+            "path": "sidecarfile1.parquet",
+            "sizeInBytes": sidecar_size,
+            "modificationTime": 0,
+        }}),
+    );
+    store
+        .put(
+            &Path::from(format!("_delta_log/{filename}")),
+            checkpoint_content.into(),
+        )
+        .await?;
+    let checkpoint_file = log_root.join(filename)?.to_string();
+
+    let hint = LastCheckpointHint {
+        version: 10,
+        v2_checkpoint: Some(LastCheckpointV2 {
+            path: filename.to_string(),
+            sidecar_files: Some(vec![Sidecar::new(
+                "sidecarfile1.parquet".to_string(),
+                sidecar_size,
+                0,
+                None,
+            )]),
+            non_file_actions: Some(vec![HintAction::CheckpointMetadata(CheckpointMetadata {
+                version: 10,
+                tags: Some(std::collections::HashMap::from([(
+                    SIDECAR_FILE_SCHEMA_TAG.to_string(),
+                    serde_json::to_string(sidecar_schema.as_ref()).unwrap(),
+                )])),
+            })]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let read_schema = get_all_actions_schema().project(&[ADD_NAME, SIDECAR_NAME])?;
+    let read_adds = |hint: Option<LastCheckpointHint>| -> KernelResult<(Vec<String>, u64, u64)> {
+        let engine = CountingEngine::new(sync_engine.clone());
+        let log_segment = LogSegment::try_new(
+            LogSegmentFiles {
+                checkpoint_parts: vec![create_log_path(&checkpoint_file)],
+                ..Default::default()
+            },
+            log_root.clone(),
+            None,
+            hint,
+        )?;
+        let mut visitor = AddVisitor::default();
+        for batch in log_segment
+            .create_checkpoint_stream(&engine, read_schema.clone(), None, None, None)?
+            .actions
+        {
+            visitor.visit_rows_of(&*batch?.actions)?;
+        }
+        let paths = visitor.adds.into_iter().map(|add| add.path).collect();
+        Ok((paths, engine.json.op_count(), engine.parquet.op_count()))
+    };
+
+    let (paths_without_hint, json_without_hint, parquet_without_hint) = read_adds(None)?;
+    let (paths_with_hint, json_with_hint, parquet_with_hint) = read_adds(Some(hint))?;
+
+    assert!(!paths_with_hint.is_empty());
+    assert_eq!(paths_with_hint, paths_without_hint);
+    // Without the hint: sidecar lookup and checkpoint read; sidecar footer and sidecar read.
+    assert_eq!((json_without_hint, parquet_without_hint), (2, 2));
+    // With the hint: only the checkpoint read and the sidecar read remain.
+    assert_eq!((json_with_hint, parquet_with_hint), (1, 1));
+    Ok(())
+}
+
 // Tests the end-to-end process of creating a checkpoint stream.
 // Verifies that:
 // - The checkpoint file is read and produces batches containing references to sidecar files.
