@@ -49,7 +49,7 @@ use super::ir::nodes::{
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
-    ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
+    ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col, null_lit,
 };
 use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
@@ -474,6 +474,34 @@ impl PlanBuilder {
             }
             _ => self.project(expr, out),
         }
+    }
+
+    /// Project `self` onto `schema`. Each field named in `columns` takes its expression; every
+    /// other field of `schema` is NULL. Lets several inputs share one output schema, e.g. the
+    /// branches of a [`union_all`](Self::union_all).
+    ///
+    /// Produces an error when a name in `columns` is not a field of `schema`, or when an
+    /// expression references a column absent from `self`'s schema.
+    pub(crate) fn project_onto<'a>(
+        self,
+        schema: &SchemaRef,
+        columns: impl IntoIterator<Item = (&'a str, Expression)>,
+    ) -> KernelResult<Self> {
+        let mut columns: HashMap<&str, Expression> = columns.into_iter().collect();
+        let exprs: Vec<Expression> = schema
+            .fields()
+            .map(|field| {
+                columns
+                    .remove(field.name().as_str())
+                    .unwrap_or_else(|| null_lit(field.data_type().clone()))
+            })
+            .collect();
+        if let Some(name) = columns.keys().next() {
+            return Err(KernelError::schema(format!(
+                "project_onto: {name:?} is not a field of the output schema"
+            )));
+        }
+        self.project(Expression::struct_from(exprs), Arc::clone(schema))
     }
 
     /// Read data files named by `self`'s rows. Output schema is `dynamic_scan.schema`. See

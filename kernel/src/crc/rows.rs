@@ -1,9 +1,29 @@
 //! The live state of a table version as per-bin file statistics and live non-file actions, and the
-//! [`Crc`] built from it. The checkpoint replay folds the checkpoint's live files into
-//! [`CrcRows`] with [`CrcRowsBuilder`] and builds the CRC with [`CrcRows::into_crc`].
+//! [`Crc`] built from it. The full CRC plan returns [`CrcRows`]; the checkpoint replay folds the
+//! checkpoint's live files into them with [`CrcRowsBuilder`]. Both build the CRC with
+//! [`CrcRows::into_crc`].
+//!
+//! Each row sets exactly one of its columns:
+//!
+//! ```text
+//! sizeBins: {sizeBin, files, bytes, sizedFiles, minSize}            one per non-empty size bin
+//! dvBins: {dvBin, dvFiles, dvCount, deletedRows, minCardinality}    one per non-empty DV bin
+//! txn: {appId, version, lastUpdated}                                one per live transaction
+//! domainMetadata: {domain, configuration, removed}                  one per live domain
+//!
+//! | sizeBins                | dvBins          | txn                        | domainMetadata |
+//! |-------------------------|-----------------|----------------------------|----------------|
+//! | {0, 3, 3072, 3, 1000}   | NULL            | NULL                       | NULL           |
+//! | NULL                    | {1, 1, 1, 5, 5} | NULL                       | NULL           |
+//! | NULL                    | NULL            | {"app", 4, 1700000001000}  | NULL           |
+//! ```
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
+
+#[cfg(feature = "declarative-plans")]
+use delta_kernel_derive::TryFromStructRows;
+use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{
     Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
@@ -13,9 +33,26 @@ use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
 use crate::table_features::TableFeature;
 use crate::{KernelError, KernelResult, Version};
 
+/// Column names of the rows. Each matches a field of [`SizeBin`], [`DvBin`] or [`CrcRows`].
+#[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+pub(crate) mod columns {
+    pub(crate) const SIZE_BIN: &str = "sizeBin";
+    pub(crate) const FILES: &str = "files";
+    pub(crate) const BYTES: &str = "bytes";
+    pub(crate) const SIZED_FILES: &str = "sizedFiles";
+    pub(crate) const MIN_SIZE: &str = "minSize";
+    pub(crate) const DV_BIN: &str = "dvBin";
+    pub(crate) const DV_FILES: &str = "dvFiles";
+    pub(crate) const DV_COUNT: &str = "dvCount";
+    pub(crate) const DELETED_ROWS: &str = "deletedRows";
+    pub(crate) const MIN_CARDINALITY: &str = "minCardinality";
+    pub(crate) const SIZE_BINS: &str = "sizeBins";
+    pub(crate) const DV_BINS: &str = "dvBins";
+}
+
 /// The size statistics of the live files in one file-size bin. `size_bin` is NULL for the files
 /// without a size.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, TryFromStructData)]
 pub(crate) struct SizeBin {
     pub(crate) size_bin: Option<i64>,
     pub(crate) files: i64,
@@ -26,7 +63,7 @@ pub(crate) struct SizeBin {
 
 /// The deleted-record statistics of the live files in one deleted-record bin. A file without a
 /// deletion vector falls in bin 0.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, TryFromStructData)]
 pub(crate) struct DvBin {
     pub(crate) dv_bin: Option<i64>,
     pub(crate) dv_files: i64,
@@ -37,6 +74,7 @@ pub(crate) struct DvBin {
 
 /// The per-bin file statistics and live non-file actions of a table version.
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "declarative-plans", derive(TryFromStructRows))]
 pub(crate) struct CrcRows {
     pub(crate) size_bins: Vec<SizeBin>,
     pub(crate) dv_bins: Vec<DvBin>,
@@ -155,7 +193,8 @@ impl CrcRows {
     }
 }
 
-/// Folds live files and non-file actions into [`CrcRows`], binning and aggregating the files.
+/// Folds live files and non-file actions into [`CrcRows`], binning and aggregating the files as
+/// the full CRC plan does.
 #[derive(Debug)]
 pub(crate) struct CrcRowsBuilder {
     size_boundaries: Vec<i64>,
@@ -251,7 +290,8 @@ pub(crate) fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool 
 }
 
 /// The bin of `value` among sorted `boundaries`: the number of boundaries after the first that are
-/// at most `value`, so values below the first boundary fall in bin 0.
+/// at most `value`, so values below the first boundary fall in bin 0. The full CRC plan computes
+/// the same bin.
 fn bin_index(boundaries: &[i64], value: i64) -> i64 {
     let after_first = boundaries.get(1..).unwrap_or_default();
     after_first.partition_point(|boundary| *boundary <= value) as i64

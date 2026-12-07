@@ -123,14 +123,12 @@ pub(super) fn build_plan(
             .field_at(&ColumnName::new([check.name()]))
             .map_err(|_| invalid_summary(format!("Unknown check: {:?}", check.name())))?;
     }
-    let expressions = schema.fields().map(|field| {
+    let input = input.project_onto(
+        schema,
         checks
             .iter()
-            .find(|check| check.name() == field.name())
-            .map(|check| check.project_error())
-            .unwrap_or_else(|| null_lit(field.data_type().clone()))
-    });
-    let input = input.project(Expression::struct_from(expressions), schema.clone())?;
+            .map(|check| (check.name(), check.project_error())),
+    )?;
 
     let mut aggregate = Aggregate::ungrouped(schema.clone());
     for field in schema.fields() {

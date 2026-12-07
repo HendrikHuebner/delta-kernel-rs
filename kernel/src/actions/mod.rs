@@ -93,17 +93,34 @@ pub(crate) const CONTENT_ROOT_NAME: &str = "contentRoot";
 
 pub(crate) const INTERNAL_DOMAIN_PREFIX: &str = "delta.";
 
+/// Field names inside actions, as they appear in the action schemas. Plans name action columns
+/// with these, e.g. `col!(ADD_NAME, fields::PATH)`.
+#[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+pub(crate) mod fields {
+    pub(crate) const PATH: &str = "path";
+    pub(crate) const SIZE: &str = "size";
+    pub(crate) const DELETION_VECTOR: &str = "deletionVector";
+    pub(crate) const CARDINALITY: &str = "cardinality";
+    pub(crate) const ID: &str = "id";
+    pub(crate) const MIN_READER_VERSION: &str = "minReaderVersion";
+    pub(crate) const APP_ID: &str = "appId";
+    pub(crate) const VERSION: &str = "version";
+    pub(crate) const LAST_UPDATED: &str = "lastUpdated";
+    pub(crate) const DOMAIN: &str = "domain";
+    pub(crate) const REMOVED: &str = "removed";
+}
+
 /// Returns the required leaf used to identify rows containing `action_name`.
 ///
 /// Returns `None` when `action_name` is unknown or has no required identifying leaf.
 pub(crate) fn action_presence_leaf(action_name: &str) -> Option<&'static str> {
     match action_name {
-        ADD_NAME | REMOVE_NAME | CDC_NAME | SIDECAR_NAME => Some("path"),
-        METADATA_NAME => Some("id"),
-        PROTOCOL_NAME => Some("minReaderVersion"),
-        SET_TRANSACTION_NAME => Some("appId"),
-        DOMAIN_METADATA_NAME => Some("domain"),
-        CHECKPOINT_METADATA_NAME => Some("version"),
+        ADD_NAME | REMOVE_NAME | CDC_NAME | SIDECAR_NAME => Some(fields::PATH),
+        METADATA_NAME => Some(fields::ID),
+        PROTOCOL_NAME => Some(fields::MIN_READER_VERSION),
+        SET_TRANSACTION_NAME => Some(fields::APP_ID),
+        DOMAIN_METADATA_NAME => Some(fields::DOMAIN),
+        CHECKPOINT_METADATA_NAME => Some(fields::VERSION),
         _ => None,
     }
 }
@@ -1363,7 +1380,7 @@ pub(crate) struct Cdc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct SetTransaction {
     /// A unique identifier for the application performing the transaction.
     pub(crate) app_id: String,
@@ -2080,7 +2097,9 @@ impl CheckpointMetadata {
 /// Note that the `delta.*` domain is reserved for internal use.
 ///
 /// [DomainMetadata]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData, TryFromStructData,
+)]
 pub struct DomainMetadata {
     domain: String,
     configuration: String,
