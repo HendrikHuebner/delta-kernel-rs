@@ -15,6 +15,8 @@ mod bins;
 mod common;
 mod full;
 mod incremental;
+#[cfg(test)]
+mod tests;
 
 use crate::crc::Crc;
 use crate::path::ParsedLogPath;
