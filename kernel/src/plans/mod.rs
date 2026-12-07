@@ -113,6 +113,8 @@
 //! This module is opt-in behind the `declarative-plans` feature flag.
 
 mod builder;
+#[cfg(feature = "plan-conformance")]
+pub mod conformance;
 pub mod ir;
 pub mod proto;
 
