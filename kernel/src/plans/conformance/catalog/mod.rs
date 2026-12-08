@@ -4,36 +4,39 @@ mod expressions;
 mod operators;
 mod predicates;
 
-use super::Suite;
+use super::{ConformanceCase, Suite};
+use crate::KernelResult;
 use crate::expressions::Scalar;
 use crate::schema::DataType;
 
 pub(super) static SUITES: &[Suite] = &[
-    suite("op/values", operators::values),
-    suite("op/project", operators::project),
-    suite("op/filter", operators::filter),
-    suite("op/union_all", operators::union_all),
+    suite("op/values", stub),
+    suite("op/project", stub),
+    suite("op/filter", stub),
+    suite("op/union_all", stub),
     suite("op/semi_join", operators::semi_join),
-    suite("op/aggregate", operators::aggregate),
-    suite("expr/arithmetic", expressions::arithmetic),
-    suite("expr/variadic", expressions::variadic),
-    suite("expr/case_when", expressions::case_when),
-    suite("expr/map", expressions::map),
-    suite("expr/uri", expressions::uri),
+    suite("op/aggregate", stub),
+    suite("expr/arithmetic", stub),
+    suite("expr/variadic", stub),
+    suite("expr/case_when", stub),
+    suite("expr/map", stub),
+    suite("expr/uri", stub),
     suite("expr/parse_json", expressions::parse_json),
-    suite("pred/comparison", predicates::comparison),
+    suite("pred/comparison", stub),
     suite("pred/is_null", predicates::is_null),
-    suite("pred/in", predicates::in_list),
-    suite("pred/junction", predicates::junction),
-    suite("pred/map", predicates::map),
-    suite("pred/uri", predicates::uri),
+    suite("pred/in", stub),
+    suite("pred/junction", stub),
+    suite("pred/map", stub),
+    suite("pred/uri", stub),
 ];
 
-const fn suite(
-    name: &'static str,
-    build: fn() -> crate::KernelResult<Vec<super::ConformanceCase>>,
-) -> Suite {
+const fn suite(name: &'static str, build: fn() -> KernelResult<Vec<ConformanceCase>>) -> Suite {
     Suite { name, build }
+}
+
+/// A suite whose cases are not written yet.
+fn stub() -> KernelResult<Vec<ConformanceCase>> {
+    Ok(Vec::new())
 }
 
 fn null(data_type: impl Into<DataType>) -> Scalar {

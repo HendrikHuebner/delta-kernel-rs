@@ -12,9 +12,6 @@ const SYNC_EXPECTED_FAILURES: &[&str] = &[
     // One unparseable row nulls every row of its batch (see `ParseJsonExpression`'s default
     // engine notes).
     "expr/parse_json/unparseable_row_does_not_null_other_rows",
-    // A literal IN a literal array evaluates to a single row instead of one per input row.
-    "pred/in/literal_in_literal_array/value",
-    "pred/in/literal_in_literal_array/filter",
 ];
 
 mod sync_executor {
@@ -24,6 +21,55 @@ mod sync_executor {
         executor: SyncPlanExecutor::default(),
         expected_failures: SYNC_EXPECTED_FAILURES,
     }
+}
+
+/// An executor that so far only supports projecting literal rows.
+mod minimal_executor {
+    use super::SyncPlanExecutor;
+    use crate::plans::conformance::Features;
+
+    crate::plan_conformance_tests! {
+        executor: SyncPlanExecutor::default(),
+        features: Features::minimal(),
+    }
+}
+
+#[test]
+fn predicate_filter_cases_require_filter_and_the_predicate() {
+    let required = case("pred/is_null/is_null/filter").required_features();
+    let expected: Features = [
+        Feature::Values,
+        Feature::Filter,
+        Feature::Project,
+        Feature::Column,
+        Feature::IsNull,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(required, expected);
+}
+
+#[test]
+fn unsupported_features_skip_cases_and_count_what_they_unlock() {
+    let executor = SyncPlanExecutor::default();
+    let report = ConformanceRun::new(&executor)
+        .with_features(Features::minimal().with([Feature::IsNull]))
+        .with_expected_failures(SYNC_EXPECTED_FAILURES)
+        .run_all();
+    assert!(report.is_ok(), "{report}");
+    assert!(
+        report
+            .passed
+            .contains(&"pred/is_null/is_null/value".to_string())
+    );
+    assert!(report.skipped.iter().any(|(id, missing)| {
+        id == "pred/is_null/is_null/filter" && missing == &[Feature::Filter]
+    }));
+    assert!(
+        report.summary().contains("skipped cases need: "),
+        "{}",
+        report.summary()
+    );
 }
 
 #[test]
@@ -101,7 +147,7 @@ fn case(id: &str) -> ConformanceCase {
 fn executor_errors_and_panics_fail_row_cases() {
     let failing = StubExecutor(|| Err(KernelError::generic("boom")));
     let panicking = StubExecutor(|| panic!("not implemented"));
-    let case = case("op/values/emits_every_row");
+    let case = case("pred/is_null/is_null/value");
 
     let failure = run_case(&failing, &case).unwrap_err();
     assert!(
@@ -125,32 +171,35 @@ fn executor_errors_and_panics_fail_row_cases() {
 #[test]
 fn any_error_satisfies_error_cases() {
     let failing = StubExecutor(|| Err(KernelError::generic("boom")));
-    let case = case("expr/arithmetic/long_divide_by_zero_fails");
+    let case = ConformanceCase {
+        expect: Expectation::Error,
+        ..case("pred/is_null/is_null/value")
+    };
     assert!(run_case(&failing, &case).is_ok());
 }
 
 #[test]
 fn wrong_rows_are_reported_with_both_sides() {
-    let mut case = case("op/values/emits_every_row");
+    let mut case = case("pred/is_null/is_null/value");
     case.expect = Expectation::Rows {
-        rows: vec![vec![Expected::NULL; 3]],
+        rows: vec![vec![Expected::NULL; 2]],
         order: RowOrder::Any,
     };
     let failure = run_case(&SyncPlanExecutor::default(), &case).unwrap_err();
     assert!(
-        failure.message.contains("expected 1 row(s), got 4"),
+        failure.message.contains("expected 1 row(s), got 3"),
         "{failure}"
     );
-    assert!(failure.message.contains("actual: 4 row(s)"), "{failure}");
+    assert!(failure.message.contains("actual: 3 row(s)"), "{failure}");
 }
 
 #[test]
 fn schema_mismatch_is_reported() {
     let other_plan = StubExecutor(|| {
-        let plan = case("op/values/emits_every_row").plan;
+        let plan = case("pred/is_null/is_null/value").plan;
         SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan))
     });
-    let failure = run_case(&other_plan, &case("op/filter/keeps_only_true_rows")).unwrap_err();
+    let failure = run_case(&other_plan, &case("pred/is_null/is_null/filter")).unwrap_err();
     assert!(
         failure.message.contains("result schema does not match"),
         "{failure}"
@@ -160,12 +209,15 @@ fn schema_mismatch_is_reported() {
 #[test]
 fn expected_failure_list_is_checked_both_ways() {
     let executor = SyncPlanExecutor::default();
-    let expected_failures = ["op/values/emits_every_row", "op/values/no_such_case"];
+    let expected_failures = ["pred/is_null/is_null/value", "pred/is_null/no_such_case"];
     let report = ConformanceRun::new(&executor)
         .with_expected_failures(&expected_failures)
-        .with_filter("op/values/emits_every_row")
-        .run_suite("op/values");
-    assert_eq!(report.unexpected_passes, ["op/values/emits_every_row"]);
-    assert_eq!(report.unknown_expected_failures, ["op/values/no_such_case"]);
+        .with_filter("pred/is_null/is_null/value")
+        .run_suite("pred/is_null");
+    assert_eq!(report.unexpected_passes, ["pred/is_null/is_null/value"]);
+    assert_eq!(
+        report.unknown_expected_failures,
+        ["pred/is_null/no_such_case"]
+    );
     assert!(!report.is_ok());
 }

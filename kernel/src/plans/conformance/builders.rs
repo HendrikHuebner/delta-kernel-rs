@@ -162,16 +162,6 @@ impl ExprCase {
             },
         })
     }
-
-    /// Expects the executor to fail.
-    pub(super) fn expect_error(self) -> ConformanceCase {
-        ConformanceCase {
-            id: self.id,
-            spec: self.spec,
-            plan: self.plan,
-            expect: Expectation::Error,
-        }
-    }
 }
 
 /// A predicate case awaiting its expected three-valued results.

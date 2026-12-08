@@ -1,11 +1,11 @@
 //! Runs conformance cases against a [`PlanExecutor`] and reports the outcome.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::value::decode_cell;
-use super::{ConformanceCase, Expectation, Expected, RowOrder, Value, cases};
+use super::{ConformanceCase, Expectation, Expected, Feature, Features, RowOrder, Value, cases};
 use crate::arrow::datatypes::Schema as ArrowSchema;
 use crate::engine::arrow_conversion::TryFromArrow as _;
 use crate::engine::arrow_data::ArrowEngineData;
@@ -81,11 +81,16 @@ pub fn run_case(executor: &dyn PlanExecutor, case: &ConformanceCase) -> Result<(
 
 /// A configured run of the conformance catalog against one executor.
 ///
-/// `expected_failures` lists case ids the executor is known to fail. The run checks the list in
-/// both directions: a listed case that passes, or a listed id that names no case, fails the run,
-/// so the list never goes stale.
+/// Two settings let an executor adopt the catalog step by step:
+///
+/// - `features` declares what the executor supports. A case whose plan needs anything else is
+///   skipped and counted under the missing features, so the report doubles as a to-do list.
+/// - `expected_failures` lists case ids the executor is known to fail despite supporting their
+///   features. The run checks the list in both directions: a listed case that passes, or a listed
+///   id that names no case, fails the run, so the list never goes stale.
 pub struct ConformanceRun<'a> {
     executor: &'a dyn PlanExecutor,
+    features: Features,
     expected_failures: HashSet<&'a str>,
     filter: Option<String>,
 }
@@ -96,11 +101,18 @@ impl<'a> ConformanceRun<'a> {
     pub fn new(executor: &'a dyn PlanExecutor) -> Self {
         Self {
             executor,
+            features: Features::all(),
             expected_failures: HashSet::new(),
             filter: std::env::var(CONFORMANCE_FILTER_ENV)
                 .ok()
                 .filter(|f| !f.is_empty()),
         }
+    }
+
+    /// Runs only cases whose plans need nothing beyond `features`; skips the rest.
+    pub fn with_features(mut self, features: Features) -> Self {
+        self.features = features;
+        self
     }
 
     /// Marks `case_ids` as known failures of this executor.
@@ -148,6 +160,11 @@ impl<'a> ConformanceRun<'a> {
             .iter()
             .filter(|case| selected(&case.id) && case.id.contains(filter))
         {
+            let missing = self.features.missing_from(&case.required_features());
+            if !missing.is_empty() {
+                report.skipped.push((case.id.clone(), missing));
+                continue;
+            }
             let expected_to_fail = self.expected_failures.contains(case.id.as_str());
             match (run_case(self.executor, case), expected_to_fail) {
                 (Ok(()), false) => report.passed.push(case.id.clone()),
@@ -169,6 +186,9 @@ pub struct Report {
     pub failures: Vec<CaseFailure>,
     /// Cases that failed as expected.
     pub expected_failures: Vec<CaseFailure>,
+    /// Cases skipped because they need features the executor does not declare, with the missing
+    /// features.
+    pub skipped: Vec<(String, Vec<Feature>)>,
     /// Cases listed as expected failures that passed.
     pub unexpected_passes: Vec<String>,
     /// Expected-failure ids that name no case in the catalog.
@@ -186,6 +206,32 @@ impl Report {
             && self.catalog_error.is_none()
     }
 
+    /// One line of counts, then how many skipped cases each missing feature would unlock.
+    pub fn summary(&self) -> String {
+        let mut out = format!(
+            "plan conformance: {} passed, {} failed, {} expected failure(s), {} unexpected \
+             pass(es), {} skipped",
+            self.passed.len(),
+            self.failures.len(),
+            self.expected_failures.len(),
+            self.unexpected_passes.len(),
+            self.skipped.len(),
+        );
+        let mut unlocks: BTreeMap<Feature, usize> = BTreeMap::new();
+        for (_, missing) in &self.skipped {
+            for feature in missing {
+                *unlocks.entry(*feature).or_default() += 1;
+            }
+        }
+        if !unlocks.is_empty() {
+            let mut unlocks: Vec<_> = unlocks.into_iter().collect();
+            unlocks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let unlocks: Vec<_> = unlocks.iter().map(|(f, n)| format!("{f} ({n})")).collect();
+            let _ = write!(out, "\nskipped cases need: {}", unlocks.join(", "));
+        }
+        out
+    }
+
     /// Panics with the full report unless [`Self::is_ok`]. Intended as the last line of a test.
     #[track_caller]
     #[allow(clippy::panic, reason = "a test assertion for engines' test suites")]
@@ -198,15 +244,7 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "plan conformance: {} passed, {} failed, {} expected failure(s), {} unexpected \
-             pass(es)",
-            self.passed.len(),
-            self.failures.len(),
-            self.expected_failures.len(),
-            self.unexpected_passes.len(),
-        )?;
+        writeln!(f, "{}", self.summary())?;
         if let Some(error) = &self.catalog_error {
             writeln!(f, "\ncatalog could not be built: {error}")?;
         }

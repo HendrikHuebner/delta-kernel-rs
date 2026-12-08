@@ -22,6 +22,9 @@
 //! }
 //! ```
 //!
+//! An executor that is still being written declares the [`Features`] it supports. Cases that need
+//! more are skipped rather than failed, and the report lists which features would unlock them.
+//!
 //! Engines on the other side of the FFI (such as a Java executor behind the unified kernel) run
 //! the same cases through the FFI plan executor, which is itself a
 //! [`PlanExecutor`](crate::plans::PlanExecutor): the engine
@@ -53,12 +56,14 @@
 
 mod builders;
 mod catalog;
+mod features;
 mod runner;
 mod value;
 
 #[cfg(test)]
 mod tests;
 
+pub use features::{Feature, Features};
 pub use runner::{CONFORMANCE_FILTER_ENV, CaseFailure, ConformanceRun, Report, run_case};
 pub use value::{Expected, Value};
 
@@ -76,6 +81,13 @@ pub struct ConformanceCase {
     pub plan: Plan,
     /// What executing `plan` must produce.
     pub expect: Expectation,
+}
+
+impl ConformanceCase {
+    /// The features an executor needs to run this case.
+    pub fn required_features(&self) -> Features {
+        Features::required_by(&self.plan)
+    }
 }
 
 /// The required outcome of a [`ConformanceCase`].
@@ -130,18 +142,47 @@ pub fn cases() -> KernelResult<Vec<ConformanceCase>> {
 
 /// Generates one `#[test]` per conformance suite, each running that suite against an executor.
 ///
-/// `executor` is an expression evaluated once per generated test; its value must implement
-/// [`PlanExecutor`](crate::plans::PlanExecutor). `expected_failures` (optional) is a
-/// `&[&str]` of case ids the executor is known to fail; see [`ConformanceRun`] for how the list
-/// is checked. Each test panics with a report covering every failing case of its suite. Set
-/// [`CONFORMANCE_FILTER_ENV`] to run only matching case ids.
+/// - `executor`: an expression evaluated once per generated test, whose value implements
+///   [`PlanExecutor`](crate::plans::PlanExecutor).
+/// - `features` (optional, default [`Features::all`]): what the executor supports. Cases that need
+///   anything else are skipped, and each test prints which missing features would unlock how many
+///   cases (visible with `--nocapture`).
+/// - `expected_failures` (optional): a `&[&str]` of case ids the executor supports but is known to
+///   fail; see [`ConformanceRun`] for how the list is checked.
 ///
-/// Invoke it once per test crate or module, since the generated test names are fixed.
+/// Each test panics with a report covering every failing case of its suite. Set
+/// [`CONFORMANCE_FILTER_ENV`] to run only matching case ids. Invoke the macro once per test crate
+/// or module, since the generated item names are fixed.
+///
+/// A new executor typically starts from [`Features::minimal`] and adds features as it implements
+/// them, finishing at the default:
+///
+/// ```ignore
+/// use delta_kernel::plans::conformance::{Feature, Features};
+///
+/// delta_kernel::plan_conformance_tests! {
+///     executor: MyExecutor::new(),
+///     features: Features::minimal().with([Feature::Filter, Feature::LessThan, Feature::IsNull]),
+/// }
+/// ```
 #[macro_export]
 macro_rules! plan_conformance_tests {
-    (executor: $executor:expr, expected_failures: $failures:expr $(,)?) => {
+    (
+        executor: $executor:expr
+        $(, features: $features:expr)?
+        $(, expected_failures: $failures:expr)?
+        $(,)?
+    ) => {
+        fn __plan_conformance_run(
+            executor: &dyn $crate::plans::PlanExecutor,
+        ) -> $crate::plans::conformance::ConformanceRun<'_> {
+            $crate::plans::conformance::ConformanceRun::new(executor)
+                $(.with_features($features))?
+                $(.with_expected_failures($failures))?
+        }
+
         $crate::__plan_conformance_suite_tests! {
-            [$executor] [$failures]
+            [$executor]
             op_values "op/values",
             op_project "op/project",
             op_filter "op/filter",
@@ -162,23 +203,19 @@ macro_rules! plan_conformance_tests {
             pred_uri "pred/uri",
         }
     };
-    (executor: $executor:expr $(,)?) => {
-        $crate::plan_conformance_tests!(executor: $executor, expected_failures: &[]);
-    };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __plan_conformance_suite_tests {
-    ([$executor:expr] [$failures:expr] $($test:ident $suite:literal),* $(,)?) => {
+    ([$executor:expr] $($test:ident $suite:literal),* $(,)?) => {
         $(
             #[test]
             fn $test() {
                 let executor = $executor;
-                $crate::plans::conformance::ConformanceRun::new(&executor)
-                    .with_expected_failures($failures)
-                    .run_suite($suite)
-                    .assert_ok();
+                let report = __plan_conformance_run(&executor).run_suite($suite);
+                println!("{}", report.summary());
+                report.assert_ok();
             }
         )*
 
