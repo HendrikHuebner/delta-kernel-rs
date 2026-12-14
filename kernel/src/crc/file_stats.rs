@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
 
+#[cfg(feature = "declarative-plans")]
+use super::rows::{FileCell, add_checked, bin_slot, bin_sum, overflow};
 use super::{DeletedRecordCountsHistogram, FileSizeHistogram};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData as _,
@@ -212,6 +214,59 @@ pub(crate) enum FileStatsPolicy {
     Unsupported,
 }
 
+/// Operations that update metadata on existing files by re-adding them.
+pub(crate) const IGNORE_ADDS_OPERATIONS: &[&str] = &[
+    "COMPUTE STATS",
+    "ROW TRACKING BACKFILL",
+    "ROW TRACKING UNBACKFILL",
+    "DROP FEATURE",
+    "LIQUID BACKFILL",
+    "LIQUID TAGGING",
+    "REPLACE PARTITIONED BY WITH CLUSTER BY",
+];
+
+/// Operations whose tombstones protect deletion vectors from VACUUM without removing data files.
+pub(crate) const IGNORE_REMOVES_OPERATIONS: &[&str] = &["Deletion Vector Tombstones"];
+
+/// Operations whose adds and removes all change the table's files.
+pub(crate) const APPLY_ALL_OPERATIONS: &[&str] = &[
+    // Data writes.
+    "WRITE",
+    "STREAMING UPDATE",
+    "DELETE",
+    "UPDATE",
+    "MERGE",
+    "TRUNCATE",
+    // Table creation and replacement.
+    "CREATE TABLE",
+    "CREATE TABLE AS SELECT",
+    "REPLACE TABLE",
+    "REPLACE TABLE AS SELECT",
+    "CREATE OR REPLACE TABLE AS SELECT",
+    // Schema and table metadata changes.
+    "ADD COLUMNS",
+    "DROP COLUMNS",
+    "RENAME COLUMN",
+    "CHANGE COLUMN",
+    "CHANGE COLUMNS",
+    "REPLACE COLUMNS",
+    "UPDATE SCHEMA",
+    "REMOVE COLUMN MAPPING",
+    "ADD CONSTRAINT",
+    "DROP CONSTRAINT",
+    "UPGRADE PROTOCOL",
+    // Maintenance operations.
+    "OPTIMIZE",
+    "RECOMPRESSION",
+    "REORG",
+    "VACUUM START",
+    "VACUUM END",
+    "REPAIR METADATA",
+    "CLUSTER BY",
+    "Empty Commit",
+    "DOMAIN METADATA CLEANUP",
+];
+
 impl FileStatsPolicy {
     /// Selects which file actions contribute to incremental checksum statistics.
     /// Operation names are matched exactly, including case.
@@ -219,54 +274,15 @@ impl FileStatsPolicy {
         // These operation-name heuristics depend on writer conventions. The protocol proposal at
         // https://github.com/delta-io/delta/pull/6798 makes the add/remove policy explicit through
         // `commitInfo.incremental`.
-        match operation {
-            // These operations update metadata on existing files by re-adding them.
-            "COMPUTE STATS"
-            | "ROW TRACKING BACKFILL"
-            | "ROW TRACKING UNBACKFILL"
-            | "DROP FEATURE"
-            | "LIQUID BACKFILL"
-            | "LIQUID TAGGING"
-            | "REPLACE PARTITIONED BY WITH CLUSTER BY" => Self::IgnoreAdds,
-            // These tombstones protect deletion vectors from VACUUM without removing data files.
-            "Deletion Vector Tombstones" => Self::IgnoreRemoves,
-            // Data writes.
-            "WRITE"
-            | "STREAMING UPDATE"
-            | "DELETE"
-            | "UPDATE"
-            | "MERGE"
-            | "TRUNCATE"
-            // Table creation and replacement.
-            | "CREATE TABLE"
-            | "CREATE TABLE AS SELECT"
-            | "REPLACE TABLE"
-            | "REPLACE TABLE AS SELECT"
-            | "CREATE OR REPLACE TABLE AS SELECT"
-            // Schema and table metadata changes.
-            | "ADD COLUMNS"
-            | "DROP COLUMNS"
-            | "RENAME COLUMN"
-            | "CHANGE COLUMN"
-            | "CHANGE COLUMNS"
-            | "REPLACE COLUMNS"
-            | "UPDATE SCHEMA"
-            | "REMOVE COLUMN MAPPING"
-            | "ADD CONSTRAINT"
-            | "DROP CONSTRAINT"
-            | "UPGRADE PROTOCOL"
-            // Maintenance operations.
-            | "OPTIMIZE"
-            | "RECOMPRESSION"
-            | "REORG"
-            | "VACUUM START"
-            | "VACUUM END"
-            | "REPAIR METADATA"
-            | "CLUSTER BY"
-            | "Empty Commit"
-            | "DOMAIN METADATA CLEANUP" => Self::ApplyAll,
+        if IGNORE_ADDS_OPERATIONS.contains(&operation) {
+            Self::IgnoreAdds
+        } else if IGNORE_REMOVES_OPERATIONS.contains(&operation) {
+            Self::IgnoreRemoves
+        } else if APPLY_ALL_OPERATIONS.contains(&operation) {
+            Self::ApplyAll
+        } else {
             // Manual updates and unrecognized operations have no trusted file-action policy.
-            _ => Self::Unsupported,
+            Self::Unsupported
         }
     }
 }
@@ -327,6 +343,61 @@ impl FileStatsDelta {
         self.deletion_vector_stats = self
             .deletion_vector_stats
             .and_then(|stats| stats.checked_with_file(deletion_vector, is_remove));
+    }
+
+    /// The delta of the `added` and `removed` file cells, with a net histogram over
+    /// `bin_boundaries` when given. Every cell must have a size bin and no negative bin. Fails
+    /// when a total overflows.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn try_from_cells(
+        added: &[FileCell],
+        removed: &[FileCell],
+        bin_boundaries: Option<&[i64]>,
+    ) -> KernelResult<Self> {
+        let mut histogram = bin_boundaries
+            .map(|boundaries| FileSizeHistogram::create_empty_with_boundaries(boundaries.to_vec()))
+            .transpose()?;
+        let mut delta = Self::empty(None);
+        let mut dv = DeletionVectorStatsDelta::default();
+        for (cells, sign) in [(added, 1i64), (removed, -1i64)] {
+            let (mut files, mut bytes) = (0i64, 0i64);
+            for cell in cells {
+                let cell_bytes = bin_sum(cell.bytes)?;
+                add_checked(&mut files, cell.files)?;
+                add_checked(&mut bytes, cell_bytes)?;
+                if let Some(histogram) = histogram.as_mut() {
+                    add_checked(
+                        bin_slot(&mut histogram.file_counts, cell.size_bin)?,
+                        sign * cell.files,
+                    )?;
+                    add_checked(
+                        bin_slot(&mut histogram.total_bytes, cell.size_bin)?,
+                        sign * cell_bytes,
+                    )?;
+                }
+                // A file without a DV counts in deleted-record bin 0, but not as a DV.
+                add_checked(
+                    bin_slot(&mut dv.net_histogram, Some(cell.dv_bin.unwrap_or(0)))?,
+                    sign * cell.files,
+                )?;
+                if cell.dv_bin.is_some() {
+                    add_checked(&mut dv.net_deletion_vectors, sign * cell.files)?;
+                    add_checked(
+                        &mut dv.net_deleted_records,
+                        sign * bin_sum(cell.deleted_rows)?,
+                    )?;
+                }
+            }
+            let (files, bytes) = (to_u64(files)?, to_u64(bytes)?);
+            if sign > 0 {
+                (delta.gross_add_files, delta.gross_add_bytes) = (files, bytes);
+            } else {
+                (delta.gross_remove_files, delta.gross_remove_bytes) = (files, bytes);
+            }
+        }
+        delta.net_histogram = histogram;
+        delta.deletion_vector_stats = Some(dv);
+        Ok(delta)
     }
 
     /// Net change in file count (added minus removed).
@@ -590,6 +661,11 @@ impl FilteredRowVisitor for DeletionVectorStatsVisitor<'_> {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "declarative-plans")]
+fn to_u64(value: i64) -> KernelResult<u64> {
+    u64::try_from(value).map_err(|_| overflow())
 }
 
 #[cfg(test)]
