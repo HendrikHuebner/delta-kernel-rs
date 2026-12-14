@@ -8,6 +8,9 @@
 //!   newest-action-wins replay that the scan and checkpoint plans share.
 //! - [`incremental_crc`] advances a CRC over the commit files after it. The cells are also grouped
 //!   by commit version, so no join is needed to apply each commit's file statistics policy.
+//! - A declarative commit computes its own file statistics with the same aggregate
+//!   ([`commit_file_stats`]), and the post-commit snapshot advances the read snapshot's CRC with
+//!   them, as for an imperative commit.
 //!
 //! The plans don't read transactions or domains, so the CRCs omit `setTransactions` and
 //! `domainMetadata`. [`full_crc_plan`] and [`incremental_crc_plan`] return the plans without
@@ -23,6 +26,8 @@ mod full;
 mod incremental;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use incremental::commit_file_stats;
 
 use crate::actions::{Metadata, Protocol};
 use crate::crc::{Crc, FileSizeHistogram};

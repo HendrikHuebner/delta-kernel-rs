@@ -11,6 +11,8 @@
 //! A commit with file actions and an operation without a known file statistics policy, or without
 //! a `commitInfo`, makes the file statistics indeterminate, as in log replay. The plan doesn't
 //! read transactions or domains, so the CRC omits them.
+//!
+//! [`commit_file_stats`] aggregates a declarative commit's own file actions the same way.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -27,7 +29,7 @@ use crate::crc::rows::tracks_dv_stats;
 use crate::crc::{Crc, CrcDelta, FileStatsDelta};
 use crate::expressions::{Expression as Expr, Predicate, Scalar, col, lit, null_lit};
 use crate::path::ParsedLogPath;
-use crate::plans::ir::nodes::ScanFile;
+use crate::plans::ir::nodes::{RelationRef, ScanFile};
 use crate::plans::{Plan, PlanBuilder, PlanExecutor};
 use crate::schema::{DataType, SchemaRef, StructType};
 use crate::{KernelError, KernelResult, Version};
@@ -166,6 +168,32 @@ pub(crate) fn into_crc_delta(
         invalid_file_stats,
         ..Default::default()
     })
+}
+
+/// The file statistics of a declarative commit's `actions`, in the commit schema, with a net
+/// histogram over `bin_boundaries` when given. Every add and remove counts: the committing
+/// transaction decides whether its operation is incremental-safe. Fails on a file action with a
+/// missing or negative size or a negative DV cardinality.
+pub(crate) fn commit_file_stats(
+    executor: &dyn PlanExecutor,
+    actions: &RelationRef,
+    bin_boundaries: Option<&[i64]>,
+) -> KernelResult<FileStatsDelta> {
+    let actions = tag(PlanBuilder::relation_source(actions.clone()), None, None)?;
+    let boundaries = bin_boundaries.map_or_else(default_size_boundaries, <[i64]>::to_vec);
+    let plan = cells_plan(actions, false, &boundaries)?.build()?;
+    let (mut added, mut removed) = (vec![], vec![]);
+    for cell in cells::execute(executor, plan, false)? {
+        if cell.file.invalid_file_stats().is_some() {
+            return Err(invalid_file());
+        }
+        if cell.kind == kind::ADD {
+            added.push(cell.file);
+        } else {
+            removed.push(cell.file);
+        }
+    }
+    FileStatsDelta::try_from_cells(&added, &removed, Some(&boundaries))
 }
 
 /// Checks that `commits` start right after `base_version` and have no gaps.
