@@ -48,7 +48,7 @@ use crate::table_properties::{
     ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
     ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
     MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED, TableProperties,
-    canonicalize_property_batch_for_create, is_table_feature_signal_key,
+    canonicalize_property_batch_for_create, is_table_feature_signal_key, parse_bool,
     strip_table_feature_signal_prefix, validate_log_and_deleted_file_retention,
     validate_property_values_for_create,
 };
@@ -183,9 +183,11 @@ struct ValidatedTableProperties {
 }
 
 impl ValidatedTableProperties {
-    /// Returns `true` iff `properties[key] == "true"`.
+    /// Returns `true` iff `properties[key]` parses as boolean `true`.
     fn is_property_true(&self, key: &str) -> bool {
-        self.properties.get(key).map(String::as_str) == Some("true")
+        self.properties
+            .get(key)
+            .is_some_and(|value| parse_bool(value) == Some(true))
     }
 
     /// Requires `delta.columnMapping.mode` to be one of `allowed` for `feature_name`, and sets it
@@ -544,7 +546,7 @@ fn maybe_enable_ict_for_catalog_managed(
         if validated
             .properties
             .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-            .is_some_and(|v| v != "true")
+            .is_some_and(|v| parse_bool(v) != Some(true))
         {
             return Err(KernelError::generic(format!(
                 "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', \
@@ -674,7 +676,7 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
                 .properties
                 .insert(ENABLE_ROW_TRACKING.to_string(), "true".to_string());
         }
-        Some("true") => {}
+        Some(value) if parse_bool(value) == Some(true) => {}
         Some(other) => {
             return Err(KernelError::generic(format!(
                 "IcebergCompatV3 requires '{ENABLE_ROW_TRACKING}' to be 'true', got '{other}'"
@@ -733,18 +735,18 @@ fn maybe_enable_iceberg_native_v4_dependencies(
         ColumnMappingMode::Id,
         &[ColumnMappingMode::Id],
     )?;
-    for (key, required) in [
-        (ENABLE_ROW_TRACKING, "true"),
-        (ENABLE_DELETION_VECTORS, "true"),
-        (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
+    for key in [
+        ENABLE_ROW_TRACKING,
+        ENABLE_DELETION_VECTORS,
+        ENABLE_IN_COMMIT_TIMESTAMPS,
     ] {
         let value = validated
             .properties
             .entry(key.to_string())
-            .or_insert_with(|| required.to_string());
-        if value.as_str() != required {
+            .or_insert_with(|| "true".to_string());
+        if parse_bool(value) != Some(true) {
             return Err(KernelError::generic(format!(
-                "IcebergNativeV4 requires '{key}' to be '{required}', got '{value}'"
+                "IcebergNativeV4 requires '{key}' to be 'true', got '{value}'"
             )));
         }
     }
@@ -2235,6 +2237,8 @@ mod tests {
     #[rstest::rstest]
     #[case::property_true(&[("delta.enableInCommitTimestamps", "true")], true, true)]
     #[case::property_false(&[("delta.enableInCommitTimestamps", "false")], false, true)]
+    #[case::property_uppercase_true(&[("delta.enableInCommitTimestamps", "TRUE")], true, true)]
+    #[case::property_mixed_case_false(&[("delta.enableInCommitTimestamps", "False")], false, true)]
     #[case::property_absent(&[], false, false)]
     #[case::feature_signal(&[("delta.feature.inCommitTimestamp", "supported")], true, false)]
     fn test_ict_support_and_enablement(
@@ -3164,6 +3168,10 @@ mod tests {
     #[case::v3_concurrent(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], "delta.enableIcebergCompatV3")]
     #[case::deletion_vectors_enabled(
         &[(ENABLE_DELETION_VECTORS, "true")],
+        "delta.enableDeletionVectors",
+    )]
+    #[case::deletion_vectors_enabled_uppercase(
+        &[(ENABLE_DELETION_VECTORS, "TRUE")],
         "delta.enableDeletionVectors",
     )]
     fn test_v2_dependencies_rejects_invalid_combinations(

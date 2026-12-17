@@ -46,7 +46,7 @@ pub(crate) use writer::try_write_crc_file;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, parse_bool};
 use crate::{KernelError, KernelResult, Version};
 
 // ============================================================================
@@ -448,7 +448,7 @@ impl Crc {
             .metadata
             .configuration()
             .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-            .is_some_and(|value| value == "true")
+            .is_some_and(|value| parse_bool(value) == Some(true))
             && self.in_commit_timestamp_opt.is_none()
         {
             return Err(KernelError::generic(
@@ -1687,11 +1687,15 @@ mod tests {
     }
 
     #[test]
-    fn de_ict_enablement_value_is_case_sensitive() {
+    fn de_ict_enablement_value_ignores_case() {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["metadata"]["configuration"][ENABLE_IN_COMMIT_TIMESTAMPS] = serde_json::json!("True");
-        Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
+        assert!(
+            error.to_string().contains("inCommitTimestampOpt"),
+            "{error}"
+        );
     }
 
     // ===== protocol validation on the CRC deserialization path =====

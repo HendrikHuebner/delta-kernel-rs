@@ -144,12 +144,28 @@ where
 
 /// Deserialize a string representing a boolean into an `Option<bool>`. Returns `Some` if
 /// successfully parses, and `None` otherwise.
+///
+/// Matches Delta Spark, which parses with Scala's `toBoolean`: the comparison ignores case like
+/// Java's `equalsIgnoreCase`, and surrounding whitespace is not trimmed.
 pub(crate) fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
+    if java_equals_ignore_case(s, "true") {
+        Some(true)
+    } else if java_equals_ignore_case(s, "false") {
+        Some(false)
+    } else {
+        None
     }
+}
+
+/// Java's `String.equalsIgnoreCase` for an ASCII `expected`. Java compares chars after upper- and
+/// then lowercasing them, so a non-ASCII char such as U+017F (long s) can match an ASCII letter.
+fn java_equals_ignore_case(s: &str, expected: &str) -> bool {
+    s.chars().count() == expected.len()
+        && s.chars().zip(expected.chars()).all(|(actual, expected)| {
+            actual == expected
+                || actual.to_uppercase().eq(expected.to_uppercase())
+                || actual.to_lowercase().eq(expected.to_lowercase())
+        })
 }
 
 /// Deserialize a comma-separated list of column names into an `Option<Vec<ColumnName>>`. Returns
@@ -169,11 +185,35 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    #[case::lowercase("true", Some(true))]
+    #[case::uppercase("TRUE", Some(true))]
+    #[case::mixed_case("True", Some(true))]
+    #[case::lowercase_false("false", Some(false))]
+    #[case::uppercase_false("FALSE", Some(false))]
+    #[case::mixed_case_false("fAlSe", Some(false))]
+    #[case::java_case_fold("fal\u{17f}e", Some(false))]
+    #[case::leading_space(" true", None)]
+    #[case::trailing_space("true ", None)]
+    #[case::empty("", None)]
+    #[case::numeric("1", None)]
+    #[case::abbreviation("t", None)]
+    #[case::other("whatever", None)]
+    fn test_parse_bool(#[case] input: &str, #[case] expected: Option<bool>) {
+        assert_eq!(parse_bool(input), expected);
+    }
+
     #[test]
-    fn test_parse_bool() {
-        assert!(parse_bool("true").unwrap());
-        assert!(!parse_bool("false").unwrap());
-        assert_eq!(parse_bool("whatever"), None);
+    fn parses_bool_properties_case_insensitively() {
+        let properties = TableProperties::from([
+            (APPEND_ONLY, "TRUE"),
+            (ENABLE_CHANGE_DATA_FEED, "True"),
+            (ENABLE_IN_COMMIT_TIMESTAMPS, "FALSE"),
+        ]);
+        assert_eq!(properties.append_only, Some(true));
+        assert_eq!(properties.enable_change_data_feed, Some(true));
+        assert_eq!(properties.enable_in_commit_timestamps, Some(false));
+        assert!(properties.unknown_properties.is_empty());
     }
 
     #[test]
@@ -193,6 +233,8 @@ mod tests {
     #[case::compound("interval 40 days 1 hour", Duration::from_secs(40 * 86_400 + 3_600))]
     #[case::signed("interval 8 days -1 hour", Duration::from_secs(8 * 86_400 - 3_600))]
     #[case::prefixless("2 weeks", Duration::from_secs(14 * 86_400))]
+    #[case::prefixless_uppercase("30 DAYS", Duration::from_secs(30 * 86_400))]
+    #[case::uppercase_prefix("INTERVAL 30 Days", Duration::from_secs(30 * 86_400))]
     #[case::nanoseconds("interval 5 nanoseconds", Duration::from_nanos(5))]
     fn parses_stored_retention_properties(#[case] input: &str, #[case] expected: Duration) {
         let keys = [

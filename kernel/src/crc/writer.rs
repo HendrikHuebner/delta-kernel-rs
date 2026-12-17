@@ -3,7 +3,7 @@
 use url::Url;
 
 use super::{Crc, FileStatsState};
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, parse_bool};
 use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult};
 
@@ -35,7 +35,7 @@ pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> 
         .metadata
         .configuration()
         .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-        .is_some_and(|value| value == "true");
+        .is_some_and(|value| parse_bool(value) == Some(true));
     let ict_value_present = crc.in_commit_timestamp_opt.is_some();
     require!(
         !ict_enabled || ict_value_present,
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_treats_ict_enablement_value_case_sensitively() {
+    fn test_write_treats_ict_enablement_value_case_insensitively() {
         let (engine, crc_path) = writer_test_env(0);
         let mut crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
         crc.metadata = crc
@@ -303,6 +303,10 @@ mod tests {
             .with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, "True");
         crc.in_commit_timestamp_opt = None;
 
-        try_write_crc_file(&engine, crc_path.location.as_url(), &crc).unwrap();
+        let result = try_write_crc_file(&engine, crc_path.location.as_url(), &crc);
+        assert!(
+            matches!(result, Err(KernelError::ChecksumWriteUnsupported(_))),
+            "expected ChecksumWriteUnsupported, got: {result:?}"
+        );
     }
 }

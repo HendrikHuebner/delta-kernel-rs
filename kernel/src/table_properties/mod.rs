@@ -29,6 +29,7 @@ pub(crate) use config::{
     validate_log_and_deleted_file_retention, validate_property_values_for_create,
     validate_property_values_for_update, validate_retention_for_property_adds,
 };
+pub(crate) use deserialize::parse_bool;
 pub use interval::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
