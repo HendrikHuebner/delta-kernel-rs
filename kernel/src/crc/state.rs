@@ -40,6 +40,9 @@ pub enum FileStatsState {
     Indeterminate {
         /// Operation that prevented incremental statistics, when known.
         unsupported_operation: Option<String>,
+        /// Why a counted file action is invalid, if known. A missing optional remove size
+        /// prevents incremental tracking but does not imply corruption.
+        invalid_file_stats: Option<String>,
     },
 }
 
@@ -290,6 +293,7 @@ mod tests {
         assert!(
             FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             }
             .file_stats()
             .is_none()
@@ -304,6 +308,7 @@ mod tests {
 
         let indet = FileStatsState::Indeterminate {
             unsupported_operation: None,
+            invalid_file_stats: None,
         };
         assert!(!indet.is_complete());
         assert!(indet.is_indeterminate());

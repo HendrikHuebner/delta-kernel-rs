@@ -341,6 +341,8 @@ struct CrcReplayAccumulator {
     // None marks invalid file statistics for the current commit.
     current_commit_adds: Option<FileStatsDelta>,
     current_commit_removes: Option<FileStatsDelta>,
+    // Unlike an add, a remove can also lack statistics because its optional size is absent.
+    current_commit_has_negative_remove_size: bool,
 
     /// Operation from the first commitInfo, used to classify file actions at the commit boundary.
     current_commit_operation: Option<String>,
@@ -369,6 +371,7 @@ impl CrcReplayAccumulator {
             is_first_commit: true,
             current_file_url: None,
             current_commit_saw_file_action: false,
+            current_commit_has_negative_remove_size: false,
             current_commit_operation: None,
             current_commit_saw_commit_info: false,
         }
@@ -415,7 +418,7 @@ impl CrcReplayAccumulator {
             (FileStatsPolicy::IgnoreRemoves, Some(adds), _) => {
                 fs.accumulate(adds);
             }
-            _ => {
+            (_, adds, _) => {
                 warn!(
                     operation = ?self.current_commit_operation,
                     "CRC reverse-replay: commit at {} has an unsupported operation or invalid \
@@ -425,6 +428,12 @@ impl CrcReplayAccumulator {
                 self.delta.is_incremental_safe = false;
                 if policy == FileStatsPolicy::Unsupported {
                     self.delta.unsupported_operation = self.current_commit_operation.take();
+                } else if policy != FileStatsPolicy::IgnoreAdds && adds.is_none() {
+                    self.delta.invalid_file_stats =
+                        Some("an add action has a negative size".into());
+                } else if self.current_commit_has_negative_remove_size {
+                    self.delta.invalid_file_stats =
+                        Some("a remove action has a negative size".into());
                 }
             }
         }
@@ -440,6 +449,7 @@ impl CrcReplayAccumulator {
                 .clear();
         }
         self.current_commit_saw_file_action = false;
+        self.current_commit_has_negative_remove_size = false;
         self.current_commit_operation = None;
     }
 
@@ -512,6 +522,7 @@ impl CrcReplayAccumulator {
             Some(s) if s < 0 => {
                 warn!("CRC reverse-replay: remove action at {path} has negative size {s}");
                 self.current_commit_removes = None;
+                self.current_commit_has_negative_remove_size = true;
             }
             Some(s) => {
                 let Some(fs) = self.current_commit_removes.as_mut() else {
@@ -1036,6 +1047,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("an add action has a negative size")
+        );
     }
 
     // ===== remove =====
@@ -1059,6 +1074,7 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(acc.delta.invalid_file_stats, None);
     }
 
     #[test]
@@ -1068,6 +1084,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("a remove action has a negative size")
+        );
     }
 
     // ===== domainMetadata =====
@@ -1237,12 +1257,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ignore_adds("LIQUID TAGGING", 100, None)]
-    #[case::ignore_removes("Deletion Vector Tombstones", -1, Some(100))]
-    fn invalid_counted_actions_are_not_masked_by_valid_ignored_actions(
+    #[case::ignore_adds("LIQUID TAGGING", 100, None, None)]
+    #[case::ignore_negative_add("LIQUID TAGGING", -1, None, None)]
+    #[case::ignore_removes(
+        "Deletion Vector Tombstones", -1, Some(100), Some("an add action has a negative size")
+    )]
+    fn invalid_counted_actions_are_not_masked_by_ignored_actions(
         #[case] operation: &str,
         #[case] add_size: i64,
         #[case] remove_size: Option<i64>,
+        #[case] expected_reason: Option<&str>,
     ) {
         let mut acc = CrcReplayAccumulator::new(None);
         acc.process_batch_start("v1.json");
@@ -1253,6 +1277,7 @@ mod tests {
         let delta = acc.into_crc_delta();
         assert!(!delta.is_incremental_safe);
         assert!(delta.unsupported_operation.is_none());
+        assert_eq!(delta.invalid_file_stats.as_deref(), expected_reason);
     }
 
     #[test]

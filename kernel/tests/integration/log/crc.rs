@@ -1408,6 +1408,43 @@ async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent
 }
 
 #[rstest]
+#[case::full_history(WriteRoot::VersionZero)]
+#[case::stale_crc(WriteRoot::StaleCrcIncrementalBuild)]
+#[case::checkpoint(WriteRoot::CheckpointWithTail)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checksum_reports_negative_add_size(#[case] root: WriteRoot) -> delta_kernel::Result<()> {
+    // GIVEN: a malformed add following the selected replay root.
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let snap = committed.post_commit_snapshot().unwrap();
+    match root {
+        WriteRoot::VersionZero => {}
+        WriteRoot::StaleCrcIncrementalBuild => {
+            snap.write_checksum(engine.as_ref())?;
+        }
+        WriteRoot::CheckpointWithTail => {
+            snap.checkpoint(engine.as_ref(), None)?;
+        }
+        _ => unreachable!(),
+    }
+    let commit = r#"{"commitInfo":{"operation":"WRITE"}}
+{"add":{"path":"a","size":-1,"partitionValues":{},"dataChange":true,"modificationTime":0}}"#;
+    add_commit(&table_path, &LocalFileSystem::new(), 1, commit.into()).await?;
+
+    // WHEN: the snapshot replays the malformed commit during load or checksum resolution.
+    let fresh = Snapshot::builder_for(&table_path)
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(engine.as_ref())?;
+
+    // THEN: the write failure identifies the invalid action across replay paths.
+    assert_result_error_with_message(
+        fresh.write_checksum(engine.as_ref()),
+        "an add action has a negative size; the table may be corrupted",
+    );
+    Ok(())
+}
+
+#[rstest]
 #[case::checkpoint(true, IncrementalReplay::Disabled)]
 #[case::stale_crc(false, IncrementalReplay::Disabled)]
 #[case::advanced_crc(false, IncrementalReplay::Unlimited)]
