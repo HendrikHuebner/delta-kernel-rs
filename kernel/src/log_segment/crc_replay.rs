@@ -491,6 +491,13 @@ impl CrcReplayAccumulator {
         let Some(fs) = self.current_commit_adds.as_mut() else {
             return Ok(());
         };
+        // Checkpoints contain only live adds, so no removes can offset an overflow. Check
+        // before inserting into a histogram bin, whose byte total is also signed.
+        if self.current_file_url.is_none() && fs.gross_add_bytes > (i64::MAX - size) as u64 {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Cannot resolve a CRC to write: the table's file statistics overflow".to_owned(),
+            ));
+        }
         fs.gross_add_files += 1;
         fs.gross_add_bytes += size_to_u64(size)?;
         if let Some(hist) = fs.net_histogram.as_mut() {
@@ -1027,6 +1034,22 @@ mod tests {
         assert_eq!(acc.delta.file_stats.net_files(), 2);
         assert_eq!(acc.delta.file_stats.net_bytes(), 300);
         assert!(acc.delta.is_incremental_safe);
+    }
+
+    #[rstest::rstest]
+    #[case::table_total(1)]
+    #[case::histogram_bin(i64::MAX)]
+    fn checkpoint_accepts_max_table_size_and_rejects_overflow(#[case] extra_size: i64) {
+        let mut acc = CrcReplayAccumulator::new(Some(FileSizeHistogram::create_default()));
+        acc.on_add(i64::MAX - 1).unwrap();
+        acc.on_add(1).unwrap();
+        assert!(matches!(
+            acc.on_add(extra_size),
+            Err(KernelError::ChecksumWriteUnsupported(reason)) if reason.contains("overflow")
+        ));
+        acc.process_commit_file_end();
+        assert_eq!(acc.delta.file_stats.net_bytes(), i64::MAX);
+        assert_eq!(acc.delta.file_stats.net_files(), 2);
     }
 
     #[test]
